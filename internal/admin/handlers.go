@@ -107,12 +107,7 @@ func (h *Handler) Routes() chi.Router {
 
 // --- Dashboard ---
 
-type QueueStatus struct {
-	Pending    int `json:"pending"`
-	InProgress int `json:"in_progress"`
-	Completed  int `json:"completed"`
-	Failed     int `json:"failed"`
-}
+type QueueStatus = invoke.QueueStatus
 
 func (h *Handler) dashboard(w http.ResponseWriter, r *http.Request) {
 	// Check InvokeAI connection
@@ -123,12 +118,16 @@ func (h *Handler) dashboard(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	if ver, err := h.getInvokeVersion(ctx); err == nil {
+	if ver, err := h.invoke.Version(ctx); err == nil {
 		invokeOK = true
 		invokeVersion = ver
 	}
-	if qs, err := h.getQueueStatus(ctx); err == nil {
-		queueStatus = qs
+	var authStatus invoke.AuthStatus
+	if invokeOK {
+		authStatus = h.invoke.AuthStatus(ctx)
+		if qs, err := h.invoke.QueueStatus(ctx); err == nil {
+			queueStatus = qs
+		}
 	}
 
 	workflows, _ := workflow.ListWorkflows(h.cfg.DataDir)
@@ -144,6 +143,7 @@ func (h *Handler) dashboard(w http.ResponseWriter, r *http.Request) {
 		"ModelCount":    len(h.registry.List()),
 		"WorkflowCount": len(workflows),
 		"QueueStatus":   queueStatus,
+		"Auth":          authStatus,
 	})
 }
 
@@ -418,10 +418,19 @@ func (h *Handler) testGenerate(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	invokeModels := h.getInvokeModels(ctx)
 
-	// Fetch sub-model options for the setup form
-	allModels := h.fetchInvokeModels(ctx, "")
+	// One request for the main models and the sub-model options of the form
+	allModels, modelsErr := h.invoke.ListModels(ctx)
+	var invokeModels []InvokeModel
+	for _, m := range allModels {
+		if m.Type == "main" {
+			invokeModels = append(invokeModels, m)
+		}
+	}
+	modelsError := ""
+	if modelsErr != nil {
+		modelsError = modelsErr.Error()
+	}
 	var qwen3Encoders, fluxVAEs []InvokeModel
 	for _, m := range allModels {
 		switch m.Type {
@@ -460,6 +469,7 @@ func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 		"Qwen3Encoders": qwen3Encoders,
 		"FluxVAEs":      fluxVAEs,
 		"ModelsByType":  byType,
+		"ModelsError":   modelsError,
 	})
 }
 
@@ -541,41 +551,21 @@ func (h *Handler) setupInstall(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/models", http.StatusSeeOther)
 }
 
-type InvokeModel struct {
-	Key  string `json:"key"`
-	Name string `json:"name"`
-	Base string `json:"base"`
-	Type string `json:"type"`
-	Hash string `json:"hash"`
-}
-
-func (h *Handler) getInvokeModels(ctx context.Context) []InvokeModel {
-	return h.fetchInvokeModels(ctx, "main")
-}
+type InvokeModel = invoke.Model
 
 func (h *Handler) fetchInvokeModels(ctx context.Context, modelType string) []InvokeModel {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.InvokeURL+"/api/v2/models/", nil)
+	models, err := h.invoke.ListModels(ctx)
 	if err != nil {
+		h.log.Warn("fetch InvokeAI models", "error", err)
 		return nil
 	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Models []InvokeModel `json:"models"`
-	}
-	json.NewDecoder(resp.Body).Decode(&result)
 
 	if modelType == "" {
-		return result.Models
+		return models
 	}
 
 	var filtered []InvokeModel
-	for _, m := range result.Models {
+	for _, m := range models {
 		if m.Type == modelType {
 			filtered = append(filtered, m)
 		}
@@ -771,34 +761,4 @@ func (h *Handler) listWorkflows() []WorkflowInfo {
 		infos = append(infos, info)
 	}
 	return infos
-}
-
-func (h *Handler) getInvokeVersion(ctx context.Context) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.InvokeURL+"/api/v1/app/version", nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var v struct {
-		Version string `json:"version"`
-	}
-	json.NewDecoder(resp.Body).Decode(&v)
-	return v.Version, nil
-}
-
-func (h *Handler) getQueueStatus(ctx context.Context) (*QueueStatus, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, h.cfg.InvokeURL+"/api/v1/queue/default/status", nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var s struct {
-		Queue QueueStatus `json:"queue"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
-		return nil, err
-	}
-	return &s.Queue, nil
 }

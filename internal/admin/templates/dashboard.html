@@ -8,6 +8,15 @@
     {{if .InvokeVersion}}<p>Version: {{.InvokeVersion}}
       {{if .VersionOK}}<span class="badge badge-ok">OK</span>{{else}}<span class="badge badge-err">Requires {{.MinVersion}}+</span>{{end}}
     </p>{{end}}
+    {{if .InvokeOK}}
+    <p>Login:
+      {{if .Auth.Error}}<span class="badge badge-err">Failed</span>
+      {{else if not .Auth.Multiuser}}<span class="badge badge-ok">Not needed</span> <span class="text-muted">(single-user mode)</span>
+      {{else if .Auth.LoggedIn}}<span class="badge badge-ok">Signed in</span> <span class="mono">{{.Auth.User}}</span>{{if .Auth.IsAdmin}} (admin){{end}}
+      {{end}}
+    </p>
+    {{if .Auth.Error}}<p class="text-muted">{{.Auth.Error}}</p>{{end}}
+    {{end}}
   </div>
   <div class="card">
     <h3>Models</h3>

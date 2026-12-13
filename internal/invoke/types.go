@@ -1,17 +1,15 @@
 package invoke
 
-import "time"
-
 // EnqueueBatchRequest is the payload for POST /api/v1/queue/{queue_id}/enqueue_batch
 type EnqueueBatchRequest struct {
-	Batch  Batch `json:"batch"`
-	Prepend bool `json:"prepend,omitempty"`
+	Batch   Batch `json:"batch"`
+	Prepend bool  `json:"prepend,omitempty"`
 }
 
 type Batch struct {
-	Graph Graph  `json:"graph"`
-	Runs  int    `json:"runs,omitempty"`
-	Data  []any  `json:"data,omitempty"`
+	Graph Graph `json:"graph"`
+	Runs  int   `json:"runs,omitempty"`
+	Data  []any `json:"data,omitempty"`
 }
 
 // Graph is an InvokeAI workflow graph (opaque JSON structure we parameterize externally).
@@ -39,13 +37,17 @@ type QueueItem struct {
 
 // QueueItemStatus is the response from GET /api/v1/queue/{queue_id}/items/{item_id}
 type QueueItemStatus struct {
-	ItemID    int       `json:"item_id"`
-	BatchID   string    `json:"batch_id"`
-	SessionID string    `json:"session_id"`
-	Status    string    `json:"status"`
-	Error     string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ItemID    int    `json:"item_id"`
+	BatchID   string `json:"batch_id"`
+	SessionID string `json:"session_id"`
+	Status    string `json:"status"`
+	Error     string `json:"error,omitempty"`
+	// InvokeAI reports a failure here; Error is filled from it.
+	ErrorMessage string `json:"error_message,omitempty"`
+	// Kept as text: InvokeAI sends timestamps without a zone, which time.Time
+	// cannot decode, and a decode error would break polling altogether.
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 // InvocationOutput represents an output from a completed invocation.
@@ -78,4 +80,21 @@ type QueueItemDetail struct {
 type SocketEvent struct {
 	Event string         `json:"event"`
 	Data  map[string]any `json:"data"`
+}
+
+// QueueStatus holds the item counts of a queue.
+type QueueStatus struct {
+	Pending    int `json:"pending"`
+	InProgress int `json:"in_progress"`
+	Completed  int `json:"completed"`
+	Failed     int `json:"failed"`
+}
+
+// Model is an installed InvokeAI model, as GET /api/v2/models/ lists it.
+type Model struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+	Base string `json:"base"`
+	Type string `json:"type"`
+	Hash string `json:"hash"`
 }

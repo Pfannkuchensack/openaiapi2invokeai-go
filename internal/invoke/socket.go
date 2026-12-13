@@ -3,8 +3,11 @@ package invoke
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -15,6 +18,9 @@ import (
 func (c *Client) WaitForCompletion(ctx context.Context, batchID string, itemID int) (*QueueItemStatus, error) {
 	status, err := c.waitViaSocketIO(ctx, batchID, itemID)
 	if err != nil {
+		if errors.Is(err, ErrCredentialsRequired) || ctx.Err() != nil {
+			return nil, err
+		}
 		c.log.Warn("socket.io wait failed, falling back to polling", "error", err)
 		return c.PollUntilComplete(ctx, itemID, 2*time.Second)
 	}
@@ -27,9 +33,20 @@ func (c *Client) waitViaSocketIO(ctx context.Context, batchID string, itemID int
 		return nil, err
 	}
 
-	c.log.Debug("socket.io connecting", "url", wsURL)
+	// In multiuser mode InvokeAI rejects a socket without a token, and only
+	// sends a user the events of their own queue items.
+	token, err := c.authToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	header := http.Header{}
+	if token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
 
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	c.log.Debug("socket.io connecting", "url", wsURL, "authenticated", token != "")
+
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, header)
 	if err != nil {
 		return nil, fmt.Errorf("websocket dial: %w", err)
 	}
@@ -46,8 +63,14 @@ func (c *Client) waitViaSocketIO(ctx context.Context, batchID string, itemID int
 	c.log.Debug("socket.io EIO open", "data", truncate(msg[1:], 80))
 
 	// 2. Send Socket.IO CONNECT to default namespace "/"
-	// Format: "40" (EIO message + SIO connect)
-	if err := conn.WriteMessage(websocket.TextMessage, []byte("40")); err != nil {
+	// Format: "40" (EIO message + SIO connect), with the auth payload
+	// 40{"token":"..."} that InvokeAI's connect handler reads.
+	connectPacket := "40"
+	if token != "" {
+		auth, _ := json.Marshal(map[string]string{"token": token})
+		connectPacket += string(auth)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(connectPacket)); err != nil {
 		return nil, fmt.Errorf("send SIO connect: %w", err)
 	}
 
@@ -55,6 +78,10 @@ func (c *Client) waitViaSocketIO(ctx context.Context, batchID string, itemID int
 	_, msg, err = conn.ReadMessage()
 	if err != nil {
 		return nil, fmt.Errorf("read SIO connect ack: %w", err)
+	}
+	if len(msg) >= 2 && msg[0] == '4' && msg[1] == '4' {
+		// CONNECT_ERROR: the server refused the handshake (missing or rejected token)
+		return nil, fmt.Errorf("socket.io connection refused: %s", truncate(msg[2:], 200))
 	}
 	if len(msg) < 2 || msg[0] != '4' || msg[1] != '0' {
 		return nil, fmt.Errorf("expected SIO connect ack (40...), got: %s", truncate(msg, 80))
@@ -67,6 +94,15 @@ func (c *Client) waitViaSocketIO(ctx context.Context, batchID string, itemID int
 		return nil, fmt.Errorf("emit subscribe_queue: %w", err)
 	}
 	c.log.Debug("socket.io subscribed to queue")
+
+	// The item may have finished before the subscription was in place (a fast
+	// or cached graph); its status event would then never arrive.
+	if st, err := c.GetQueueItemStatus(ctx, itemID); err == nil {
+		switch st.Status {
+		case "completed", "failed", "canceled":
+			return st, nil
+		}
+	}
 
 	// 5. Listen for queue_item_status_changed events
 	for {
@@ -159,7 +195,10 @@ func (c *Client) socketIOURL() (string, error) {
 		scheme = "wss"
 	}
 
-	return fmt.Sprintf("%s://%s/ws/socket.io/?EIO=4&transport=websocket", scheme, u.Host), nil
+	// Keep a sub-path: InvokeAI behind a proxy at /invoke serves /invoke/ws/socket.io.
+	basePath := strings.TrimRight(u.Path, "/")
+
+	return fmt.Sprintf("%s://%s%s/ws/socket.io/?EIO=4&transport=websocket", scheme, u.Host, basePath), nil
 }
 
 func truncate(b []byte, max int) string {

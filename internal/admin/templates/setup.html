@@ -17,6 +17,7 @@
 
   <div class="card">
     <h3>2. Select InvokeAI Model</h3>
+    {{if .ModelsError}}<p><span class="badge badge-err">Could not load models from InvokeAI</span> <span class="text-muted">{{.ModelsError}}</span></p>{{end}}
     {{if .InvokeModels}}
     <div class="form-group">
       <label>Available Models</label>

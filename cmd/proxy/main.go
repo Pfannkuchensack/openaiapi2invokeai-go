@@ -30,6 +30,7 @@ func main() {
 		"commit", version.Commit,
 		"listen", cfg.Addr(),
 		"invoke_url", cfg.InvokeURL,
+		"invoke_user", cfg.InvokeEmail,
 		"data_dir", cfg.DataDir,
 	)
 
@@ -48,7 +49,8 @@ func main() {
 	log.Info("registry loaded", "models", len(registry.List()))
 
 	// Initialize InvokeAI client
-	invokeClient := invoke.NewClient(cfg.InvokeURL, cfg.Timeout, log)
+	invokeClient := invoke.NewClient(cfg.InvokeURL, cfg.Timeout, log,
+		invoke.WithCredentials(cfg.InvokeEmail, cfg.InvokePassword))
 
 	srv := server.New(cfg, log, invokeClient, registry)
 

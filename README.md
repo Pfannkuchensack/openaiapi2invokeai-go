@@ -19,6 +19,7 @@ Allows tools like [Open-WebUI](https://github.com/open-webui/open-webui) and any
 
 ```bash
 # Download from releases (or build from source)
+INVOKE_EMAIL=proxy@example.com INVOKE_PASSWORD=... \
 ./invoke-openai-proxy \
   --listen-ip 0.0.0.0 \
   --port 8080 \
@@ -34,6 +35,21 @@ Or skip the manual mapping entirely — **Quick Setup** installs a ready-made wo
 SDXL, Flux, Flux2 Klein, Z-Image, SD 1.5, Krea-2, Anima or Qwen Image against a model of your choice:
 
 ![Quick Setup](docs/admin-setup.png)
+
+### InvokeAI 7: multiuser mode
+
+InvokeAI 7 runs in multiuser mode by default. Its API then answers `401` to every request without a login, and the Socket.IO
+connection is refused. Give the proxy an InvokeAI account:
+
+1. In InvokeAI, sign in as administrator and create a user for the proxy (it does not need admin rights).
+2. Start the proxy with `INVOKE_EMAIL` / `INVOKE_PASSWORD` (or `invoke_email` / `invoke_password` in `config.toml`).
+
+The proxy logs in on first use, sends the token with every request and on the Socket.IO handshake, takes over the renewed
+token InvokeAI hands back, and logs in again when a token expires or is revoked (password change, server restart with a new
+secret). Generated images belong to that account and show up in its gallery.
+
+With a single-user InvokeAI (`multiuser: false`, or InvokeAI 6) no login is needed and the credentials are ignored. The
+dashboard shows which mode was detected and whether the login works. InvokeAI 6 users can also stay on the `v6` branch.
 
 ### Open-WebUI Configuration
 
@@ -58,7 +74,9 @@ All options available as CLI flags, environment variables, or `config.toml`:
 |------|-----|---------|-------------|
 | `--listen-ip` | `PROXY_LISTEN_IP` | `127.0.0.1` | Bind address |
 | `--port` | `PROXY_PORT` | `8080` | Listen port |
-| `--invoke-url` | `INVOKE_URL` | `http://127.0.0.1:9090` | InvokeAI base URL |
+| `--invoke-url` | `INVOKE_URL` | `http://127.0.0.1:9090` | InvokeAI base URL (a sub-path such as `https://host/invoke` works) |
+| `--invoke-email` | `INVOKE_EMAIL` | _(empty)_ | InvokeAI account for multiuser mode |
+| `--invoke-password` | `INVOKE_PASSWORD` | _(empty)_ | Its password. Prefer the env var or `config.toml`: a flag is visible in the process list |
 | `--data-dir` | `PROXY_DATA_DIR` | `~/.invoke-openai-proxy` | Storage for workflows + registry |
 | `--api-key` | `PROXY_API_KEY` | _(empty)_ | Bearer token for API auth |
 | `--admin-user` | `PROXY_ADMIN_USER` | _(empty)_ | Basic-auth user for `/admin` |

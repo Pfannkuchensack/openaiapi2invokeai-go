@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -19,16 +21,63 @@ type Client struct {
 	baseURL    string
 	httpClient *http.Client
 	log        *slog.Logger
+	auth       auth
 }
 
-func NewClient(baseURL string, timeout time.Duration, log *slog.Logger) *Client {
-	return &Client{
-		baseURL: baseURL,
+// Option configures a Client.
+type Option func(*Client)
+
+// WithCredentials sets the InvokeAI account the proxy logs in with when
+// InvokeAI runs in multiuser mode.
+func WithCredentials(email, password string) Option {
+	return func(c *Client) {
+		c.auth.email = strings.TrimSpace(email)
+		c.auth.password = password
+	}
+}
+
+func NewClient(baseURL string, timeout time.Duration, log *slog.Logger, opts ...Option) *Client {
+	c := &Client{
+		// A trailing slash would double up with the API paths; a sub-path
+		// (InvokeAI behind a reverse proxy at /invoke) is kept.
+		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
 		log: log,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// readError turns a non-success response into an error carrying InvokeAI's message.
+func readError(what string, resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%s: InvokeAI refused the login (status 401): %s", what, strings.TrimSpace(string(body)))
+	case http.StatusForbidden:
+		return fmt.Errorf("%s: the InvokeAI account lacks permission (status 403): %s", what, strings.TrimSpace(string(body)))
+	}
+	return fmt.Errorf("%s failed (status %d): %s", what, resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+// getJSON fetches path and decodes the JSON response into out.
+func (c *Client) getJSON(ctx context.Context, what, path string, out any) error {
+	resp, err := c.do(ctx, http.MethodGet, path, nil, "")
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return readError(what, resp)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s: %w", what, err)
+	}
+	return nil
 }
 
 // EnqueueBatch submits a workflow graph to the default queue.
@@ -45,24 +94,16 @@ func (c *Client) EnqueueBatch(ctx context.Context, graph Graph) (*EnqueueBatchRe
 		return nil, fmt.Errorf("marshal enqueue request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/v1/queue/default/enqueue_batch", c.baseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
+	c.log.Debug("enqueuing batch")
 
-	c.log.Debug("enqueuing batch", "url", url)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/queue/default/enqueue_batch", body, "application/json")
 	if err != nil {
 		return nil, fmt.Errorf("enqueue request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		errBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("enqueue failed (status %d): %s", resp.StatusCode, string(errBody))
+		return nil, readError("enqueue", resp)
 	}
 
 	var result EnqueueBatchResponse
@@ -107,22 +148,15 @@ func (c *Client) UploadImage(ctx context.Context, data []byte, filename string, 
 		return "", err
 	}
 
-	url := fmt.Sprintf("%s/api/v1/images/upload?image_category=user&is_intermediate=true", c.baseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/images/upload?image_category=user&is_intermediate=true",
+		body.Bytes(), mw.FormDataContentType())
 	if err != nil {
 		return "", fmt.Errorf("upload image: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		errBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("upload image failed (status %d): %s", resp.StatusCode, string(errBody))
+		return "", readError("upload image", resp)
 	}
 
 	var dto struct {
@@ -149,46 +183,26 @@ func contentTypeFor(data []byte) string {
 
 // GetQueueItemStatus polls the status of a queue item.
 func (c *Client) GetQueueItemStatus(ctx context.Context, itemID int) (*QueueItemStatus, error) {
-	url := fmt.Sprintf("%s/api/v1/queue/default/i/%d", c.baseURL, itemID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
+	var status QueueItemStatus
+	if err := c.getJSON(ctx, "get queue item", fmt.Sprintf("/api/v1/queue/default/i/%d", itemID), &status); err != nil {
 		return nil, err
 	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("get queue item: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("get queue item failed (status %d): %s", resp.StatusCode, string(errBody))
-	}
-
-	var status QueueItemStatus
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		return nil, fmt.Errorf("decode queue item status: %w", err)
+	if status.Error == "" {
+		status.Error = status.ErrorMessage
 	}
 	return &status, nil
 }
 
 // GetImageBytes fetches the generated image by name.
 func (c *Client) GetImageBytes(ctx context.Context, imageName string) ([]byte, string, error) {
-	url := fmt.Sprintf("%s/api/v1/images/i/%s/full", c.baseURL, imageName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, "", err
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(ctx, http.MethodGet, "/api/v1/images/i/"+url.PathEscape(imageName)+"/full", nil, "")
 	if err != nil {
 		return nil, "", fmt.Errorf("fetch image: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("fetch image failed (status %d)", resp.StatusCode)
+		return nil, "", readError("fetch image", resp)
 	}
 
 	data, err := io.ReadAll(resp.Body)
@@ -213,6 +227,9 @@ func (c *Client) PollUntilComplete(ctx context.Context, itemID int, interval tim
 		case <-ticker.C:
 			status, err := c.GetQueueItemStatus(ctx, itemID)
 			if err != nil {
+				if errors.Is(err, ErrCredentialsRequired) {
+					return nil, err
+				}
 				c.log.Warn("poll error", "item_id", itemID, "error", err)
 				continue
 			}
@@ -229,26 +246,9 @@ func (c *Client) PollUntilComplete(ctx context.Context, itemID int, interval tim
 
 // GetQueueItemDetail fetches the full detail of a queue item including session results.
 func (c *Client) GetQueueItemDetail(ctx context.Context, itemID int) (*QueueItemDetail, error) {
-	url := fmt.Sprintf("%s/api/v1/queue/default/i/%d", c.baseURL, itemID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("get queue item detail: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("get queue item detail failed (status %d): %s", resp.StatusCode, string(errBody))
-	}
-
 	var detail QueueItemDetail
-	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
-		return nil, fmt.Errorf("decode queue item detail: %w", err)
+	if err := c.getJSON(ctx, "get queue item detail", fmt.Sprintf("/api/v1/queue/default/i/%d", itemID), &detail); err != nil {
+		return nil, err
 	}
 	return &detail, nil
 }
@@ -262,4 +262,50 @@ func (c *Client) GetImageNames(detail *QueueItemDetail) []string {
 		}
 	}
 	return names
+}
+
+// Version returns InvokeAI's version. The route needs no login.
+func (c *Client) Version(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/app/version", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", readError("version", resp)
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", fmt.Errorf("decode version: %w", err)
+	}
+	return v.Version, nil
+}
+
+// QueueStatus returns the counts of the default queue. In multiuser mode
+// InvokeAI counts only the logged-in account's items unless it is an admin.
+func (c *Client) QueueStatus(ctx context.Context) (*QueueStatus, error) {
+	var s struct {
+		Queue QueueStatus `json:"queue"`
+	}
+	if err := c.getJSON(ctx, "queue status", "/api/v1/queue/default/status", &s); err != nil {
+		return nil, err
+	}
+	return &s.Queue, nil
+}
+
+// ListModels returns every model installed in InvokeAI.
+func (c *Client) ListModels(ctx context.Context) ([]Model, error) {
+	var result struct {
+		Models []Model `json:"models"`
+	}
+	if err := c.getJSON(ctx, "list models", "/api/v2/models/", &result); err != nil {
+		return nil, err
+	}
+	return result.Models, nil
 }

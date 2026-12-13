@@ -21,6 +21,10 @@ type Config struct {
 	Timeout   time.Duration `toml:"timeout"`
 	NoBrowser bool          `toml:"no_browser"`
 	LogLevel  string        `toml:"log_level"`
+
+	// InvokeAI account for multiuser mode (the default since InvokeAI 7)
+	InvokeEmail    string `toml:"invoke_email"`
+	InvokePassword string `toml:"invoke_password"`
 }
 
 func DefaultDataDir() string {
@@ -38,6 +42,8 @@ func Load() (*Config, error) {
 	flag.StringVar(&cfg.ListenIP, "listen-ip", "127.0.0.1", "Bind address")
 	flag.IntVar(&cfg.Port, "port", 8080, "Listen port")
 	flag.StringVar(&cfg.InvokeURL, "invoke-url", "http://127.0.0.1:9090", "InvokeAI base URL")
+	flag.StringVar(&cfg.InvokeEmail, "invoke-email", "", "InvokeAI account email (multiuser mode)")
+	flag.StringVar(&cfg.InvokePassword, "invoke-password", "", "InvokeAI account password (multiuser mode; prefer INVOKE_PASSWORD or config.toml)")
 	flag.StringVar(&cfg.DataDir, "data-dir", DefaultDataDir(), "Data directory for workflows and registry")
 	flag.StringVar(&cfg.APIKey, "api-key", "", "Optional Bearer token for API auth")
 	flag.StringVar(&cfg.AdminUser, "admin-user", "", "Basic-auth user for /admin")
@@ -76,6 +82,12 @@ func applyFileDefaults(cfg *Config, fileCfg *Config) {
 	if !flagChanged("invoke-url") && fileCfg.InvokeURL != "" {
 		cfg.InvokeURL = fileCfg.InvokeURL
 	}
+	if !flagChanged("invoke-email") && fileCfg.InvokeEmail != "" {
+		cfg.InvokeEmail = fileCfg.InvokeEmail
+	}
+	if !flagChanged("invoke-password") && fileCfg.InvokePassword != "" {
+		cfg.InvokePassword = fileCfg.InvokePassword
+	}
 	if !flagChanged("data-dir") && fileCfg.DataDir != "" {
 		cfg.DataDir = fileCfg.DataDir
 	}
@@ -108,6 +120,12 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("INVOKE_URL"); v != "" && !flagChanged("invoke-url") {
 		cfg.InvokeURL = v
+	}
+	if v := os.Getenv("INVOKE_EMAIL"); v != "" && !flagChanged("invoke-email") {
+		cfg.InvokeEmail = v
+	}
+	if v := os.Getenv("INVOKE_PASSWORD"); v != "" && !flagChanged("invoke-password") {
+		cfg.InvokePassword = v
 	}
 	if v := os.Getenv("PROXY_DATA_DIR"); v != "" && !flagChanged("data-dir") {
 		cfg.DataDir = v
